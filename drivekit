@@ -58,7 +58,7 @@ _dev_exists() { case "$DK_OS" in Darwin) diskutil info "$1" >/dev/null 2>&1 ;; *
 _is_whole_disk() {
   case "$DK_OS" in
     Darwin) [[ "$1" =~ ^disk[0-9]+$ ]] ;;
-    *) [[ "$(lsblk -dno TYPE "/dev/$1" 2>/dev/null)" == disk ]] ;;
+    *) [[ "$(lsblk -dno TYPE "/dev/$1" 2>/dev/null)" =~ ^(disk|loop)$ ]] ;;
   esac
 }
 
@@ -185,8 +185,8 @@ _part_info_darwin() {
 _part_info_linux() {
   local id="$1" key="$2" node="/dev/$1" rm hp
   case "$key" in
-    FilesystemType) lsblk -dno FSTYPE "$node" 2>/dev/null ;;
-    VolumeName)     lsblk -dno LABEL "$node" 2>/dev/null ;;
+    FilesystemType) _lsblk_or_blkid FSTYPE TYPE "$node" ;;
+    VolumeName)     _lsblk_or_blkid LABEL LABEL "$node" ;;
     MountPoint)     findmnt -n -o TARGET --source "$node" 2>/dev/null | head -1 ;;
     TotalSize)      lsblk -dbno SIZE "$node" 2>/dev/null ;;
     MediaName)      lsblk -dno MODEL "/dev/$(whole_disk_of "$id")" 2>/dev/null ;;
@@ -196,6 +196,13 @@ _part_info_linux() {
     Content)        : ;;   # no diskutil Content on Linux; part_kind falls back to FSTYPE
     *)              : ;;
   esac
+}
+
+# lsblk reads udev's cache, which lags a fresh mkfs or is absent without udev; blkid probes the device.
+_lsblk_or_blkid() { # $1=lsblk column  $2=blkid tag  $3=node
+  local v; v="$(lsblk -dno "$1" "$3" 2>/dev/null)"
+  [[ -n "$v" ]] || v="$(blkid -o value -s "$2" "$3" 2>/dev/null)" || v=""
+  printf '%s' "$v"
 }
 
 is_external() { [[ "$(part_info "$1" Internal)" != "true" ]]; }
