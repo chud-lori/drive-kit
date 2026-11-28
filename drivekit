@@ -913,8 +913,11 @@ cmd_format() {
       Linux)  # unverified on macOS dev machine
         local tcode
         case "$fs" in ext2|ext3|ext4) tcode=8300 ;; *) tcode=0700 ;; esac
+        ensure_unmounted "$target"
+        while IFS= read -r slice; do [[ -z "$slice" ]] || ensure_unmounted "$slice"; done <<< "$(_partitions_of "$target")"
+        sudo wipefs -a "/dev/$target" >/dev/null   # a damaged old GPT makes sgdisk -o fail
         sudo sgdisk -o -n "1:0:0" -t "1:$tcode" "/dev/$target"
-        sudo partprobe "/dev/$target" 2>/dev/null || true
+        rescan_disk "$target"
         slice="$(_partitions_of "$target" | tail -1)"
         [[ -n "$slice" ]] || die "Could not find the new data partition on $target"
         case "$fs" in
@@ -1142,6 +1145,12 @@ expand_single() { # like single_target but for clone/partition sources (id requi
   printf '%s' "$t"
 }
 
+human() { # bytes -> 1.5G
+  awk -v b="${1:-0}" 'BEGIN { split("B K M G T", u, " "); i = 1
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    printf (i == 1 ? "%d%s" : "%.1f%s"), b, u[i] }'
+}
+
 scratch_map() { printf '%s' "${TMPDIR:-/tmp}/dk-clone-$1.map"; }
 
 guard_image_dir() { # refuse writing the image onto the source disk
@@ -1246,14 +1255,15 @@ part_resize() {
 }
 
 part_delete() {
-  local id="${1:-}"
+  local id="${1:-}" disk
   [[ -n "$id" ]] || die "Usage: dk partition delete <diskXsY>"
   id="$(expand_single "$id")"; ! _is_whole_disk "$id" || die "Give a partition, not a whole disk"
   part_require
+  disk="$(whole_disk_of "$id")"   # before the delete: on Linux the partition node vanishes with it
   ensure_unmounted "$id"
   confirm_or_die "$id" "DELETE partition $id — its data becomes unreachable."
-  sudo sgdisk -d "$(part_num_of "$id")" "/dev/$(whole_disk_of "$id")"; sudo sgdisk -e "/dev/$(whole_disk_of "$id")"
-  rescan_disk "$(whole_disk_of "$id")"; ok "Deleted $id."
+  sudo sgdisk -d "$(part_num_of "$id")" "/dev/$disk"; sudo sgdisk -e "/dev/$disk"
+  rescan_disk "$disk"; ok "Deleted $id."
 }
 
 part_create() {
@@ -1292,7 +1302,8 @@ rescan_disk() { # make the kernel re-read the partition table
     diskutil unmountDisk "/dev/$disk" >/dev/null 2>&1 || true
     diskutil mountDisk "/dev/$disk"   >/dev/null 2>&1 || true
   else
-    sudo partprobe "/dev/$disk" 2>/dev/null || true
+    # partprobe ships with parted, which dk setup doesn't install; partx is util-linux
+    sudo partprobe "/dev/$disk" 2>/dev/null || sudo partx -u "/dev/$disk" 2>/dev/null || true
   fi
 }
 
