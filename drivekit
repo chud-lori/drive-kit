@@ -338,6 +338,8 @@ ensure_unmounted() { # release any mount (native, FUSE, or anylinuxfs VM) before
   [[ "$mp" == "$MOUNT_ROOT/"* ]] && sudo rmdir "$mp" 2>/dev/null || true
 }
 
+mount_cmd() { case "$DK_OS" in Darwin) printf 'dk mount %s' "$1" ;; *) printf 'sudo mount /dev/%s /mnt' "$1" ;; esac; }
+
 confirm_or_die() { # $1 = word user must type, $2.. = warning lines
   local expect="$1"; shift
   local line
@@ -801,13 +803,13 @@ cmd_repair() {
       have ntfsfix || die "ntfsfix not installed — run: dk setup"
       warn "NTFS repair here fixes the journal, dirty flag, and boot sector only."
       warn "Deep structural repair needs Windows chkdsk (ntfsfix schedules one for next Windows boot)."
-      sudo ntfsfix "/dev/$id" && ok "Done. Try: dk mount $id" ;;
+      sudo ntfsfix "/dev/$id" && ok "Done. Try: $(mount_cmd "$id")" ;;
     ext)
       have e2fsck || die "e2fsck not installed — run: dk setup"
       echo "Running full e2fsck repair on $id ..."
       local rc=0
       sudo e2fsck -f -y "/dev/$id" || rc=$?
-      if (( rc <= 2 )); then ok "Repair finished (exit $rc). Try: dk mount $id"
+      if (( rc <= 2 )); then ok "Repair finished (exit $rc). Try: $(mount_cmd "$id")"
       else err "e2fsck could not fully repair $id (exit $rc)."; return 1; fi ;;
     exfat)
       case "$DK_OS" in
@@ -953,11 +955,11 @@ cmd_format() {
     ntfs)
       echo "Creating NTFS on $(raw_node "$slice") (mkntfs quick format)..."
       sudo mkntfs -f -L "$label" "$(raw_node "$slice")"
-      ok "Formatted $slice as NTFS \"$label\". Mount it: dk mount $slice" ;;
+      ok "Formatted $slice as NTFS \"$label\". Mount it: $(mount_cmd "$slice")" ;;
     ext2|ext3|ext4)
       echo "Creating $fs on $(raw_node "$slice") (mke2fs)..."
       sudo mke2fs -t "$fs" -L "$label" "$(raw_node "$slice")"
-      ok "Formatted $slice as $fs \"$label\". Mount it: dk mount $slice" ;;
+      ok "Formatted $slice as $fs \"$label\". Mount it: $(mount_cmd "$slice")" ;;
   esac
 }
 
