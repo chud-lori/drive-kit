@@ -1122,7 +1122,8 @@ cmd_clone() {
     confirm_or_die "$tgt" "CLONE $srcp -> $tgt ERASES ALL DATA on $tgt ($(human "${tsz:-0}"))."
     ensure_unmounted "$tgt"
     echo "Cloning $srcp -> $tgt (ddrescue)..."
-    sudo ddrescue -f "$srcnode" "$(raw_node "$tgt")" "$(scratch_map "$tgt")"
+    sudo ddrescue -f "$srcnode" "$(raw_node "$tgt")" "$(scratch_map "$srcp" "$tgt")"
+    sudo rm -f "$(scratch_map "$srcp" "$tgt")"   # a finished map would turn the next clone into a no-op
     ok "Clone complete. Verify: sudo cmp -n ${ssz:-0} $srcnode $(raw_node "$tgt")"
   else
     # disk-to-image file
@@ -1151,7 +1152,7 @@ human() { # bytes -> 1.5G
     printf (i == 1 ? "%d%s" : "%.1f%s"), b, u[i] }'
 }
 
-scratch_map() { printf '%s' "${TMPDIR:-/tmp}/dk-clone-$1.map"; }
+scratch_map() { printf '%s' "${TMPDIR:-/tmp}/dk-clone-$1-$2.map"; }
 
 guard_image_dir() { # refuse writing the image onto the source disk
   local img="$1" src="$2" dir dev
