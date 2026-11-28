@@ -733,7 +733,9 @@ cmd_info() {
     ntfs)
       have ntfsinfo || die "ntfsinfo not installed — run: dk setup"
       echo; echo "${c_bold}== ntfsinfo ==${c_off}"
-      sudo ntfsinfo -m -f "/dev/$id" 2>/dev/null | head -30 || warn "ntfsinfo could not read $id (mounted volumes need unmounting first)" ;;
+      local out
+      if out="$(sudo ntfsinfo -m -f "/dev/$id" 2>/dev/null)"; then printf '%s\n' "$out" | head -30
+      else warn "ntfsinfo could not read $id (mounted volumes need unmounting first)"; fi ;;
     ext)
       have dumpe2fs || die "dumpe2fs not installed — run: dk setup"
       echo; echo "${c_bold}== dumpe2fs ==${c_off}"
@@ -797,7 +799,7 @@ cmd_repair() {
   case "$kind" in
     ntfs)
       have ntfsfix || die "ntfsfix not installed — run: dk setup"
-      warn "NTFS repair on macOS fixes the journal, dirty flag, and boot sector only."
+      warn "NTFS repair here fixes the journal, dirty flag, and boot sector only."
       warn "Deep structural repair needs Windows chkdsk (ntfsfix schedules one for next Windows boot)."
       sudo ntfsfix "/dev/$id" && ok "Done. Try: dk mount $id" ;;
     ext)
@@ -850,7 +852,8 @@ cmd_label() {
     ntfs)
       have ntfslabel || die "ntfslabel not installed — run: dk setup"
       ensure_unmounted "$id"
-      sudo ntfslabel "/dev/$id" "$new" && ok "Label of $id set to \"$new\"" ;;
+      # --force: dk repair leaves the volume flagged for a Windows check, which ntfslabel otherwise refuses
+      sudo ntfslabel --force "/dev/$id" "$new" && ok "Label of $id set to \"$new\"" ;;
     ext)
       have e2label || die "e2label not installed — run: dk setup"
       ensure_unmounted "$id"
