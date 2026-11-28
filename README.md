@@ -83,6 +83,18 @@ dk health sdb            # SMART verdict
 dk recover scan /dev/sdb1
 ```
 
+Internal disks are refused unless you set `EXTDISK_ALLOW_INTERNAL=1`. To try
+dk on a disk image instead of a real stick, attach it as a loop device (loop
+devices count as internal):
+
+```sh
+truncate -s 1G scratch.img
+sudo losetup -fP --show scratch.img     # prints /dev/loop0
+EXTDISK_ALLOW_INTERNAL=1 dk format loop0 ext4 TEST
+EXTDISK_ALLOW_INTERNAL=1 dk check loop0p1
+sudo losetup -d /dev/loop0
+```
+
 ## Drive tools
 
 ```sh

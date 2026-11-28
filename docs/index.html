@@ -300,6 +300,7 @@ disk5s2    ext        backup             (not mounted)
       </div>
       <div class="note">
         <p>Mounting on Linux stays native, so <code>dk mount</code> / <code>unmount</code> / <code>automount</code> are macOS-only and tell you so.</p>
+        <p>Internal disks are refused unless you set <code>EXTDISK_ALLOW_INTERNAL=1</code>. That also lets you try dk on a disk image attached with <code>losetup -fP</code>.</p>
       </div>
     </div>
   </section>
