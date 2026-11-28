@@ -308,7 +308,7 @@ expand_target() {
 single_target() {
   local target="${1:-}" out
   [[ -n "$target" ]] || die "Which disk? e.g.: dk $2 disk4s1 (see: dk list)"
-  out="$(expand_target "$target")"
+  out="$(expand_target "$target")" || exit 1   # $(...) drops set -e, so pass expand_target's refusal on
   [[ "$out" != *$'\n'* ]] || die "$target has multiple partitions — pick one (see: dk list)"
   printf '%s' "$out"
 }
