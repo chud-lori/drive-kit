@@ -446,10 +446,14 @@ cmd_setup() {
   brew install smartmontools gptfdisk
   # ext read-write engine: VM-backed anylinuxfs (dk mount --rw), Apple Silicon only
   if [[ "$(uname -m)" == "arm64" ]]; then
+    # Optional extra: a failure here must not stop setup before the next steps and doctor.
     if ! have anylinuxfs; then
-      brew tap nohajc/anylinuxfs
-      brew trust --tap nohajc/anylinuxfs >/dev/null 2>&1 || true
-      brew install anylinuxfs
+      if brew tap nohajc/anylinuxfs && { brew trust --tap nohajc/anylinuxfs >/dev/null 2>&1 || true; } \
+         && brew install anylinuxfs; then
+        ok "anylinuxfs installed (dk mount --rw for ext)."
+      else
+        warn "anylinuxfs did not install; ext stays read-only. Retry: brew trust --tap nohajc/anylinuxfs && brew install anylinuxfs"
+      fi
     fi
   else
     echo "ext read-write (anylinuxfs) needs Apple Silicon — skipping it."
