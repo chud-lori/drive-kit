@@ -25,6 +25,43 @@ die()  { err "$*"; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Run "$@" for at most $1 seconds, exit 124 on overrun (macOS has no timeout(1)).
+# Output goes through a file so a process stuck in the kernel can't hold our pipe open.
+_bounded() {
+  local secs="$1" out pid n=0 rc=0; shift
+  out="$(mktemp "${TMPDIR:-/tmp}/drivekit.XXXXXX")"
+  "$@" >"$out" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( n >= secs * 10 )); then
+      kill -9 "$pid" 2>/dev/null || true; disown "$pid" 2>/dev/null || true
+      rm -f "$out"; return 124
+    fi
+    sleep 0.1; n=$((n+1))
+  done
+  wait "$pid" || rc=$?
+  cat "$out"; rm -f "$out"; return "$rc"
+}
+
+DK_DU_STUCK="${TMPDIR:-/tmp}/drivekit-diskutil-stuck.$$"   # $$ is shared by subshells, so one timeout stops the run
+trap 'rm -f "$DK_DU_STUCK"' EXIT
+
+# diskutil query bounded to 10s; on overrun explain the way out and stop instead of hanging.
+_du() {
+  [[ ! -e "$DK_DU_STUCK" ]] || exit 1
+  local rc=0 a mp=""
+  _bounded 10 diskutil "$@" 2>/dev/null || rc=$?
+  (( rc == 124 )) || return "$rc"
+  : >"$DK_DU_STUCK"
+  for a in "$@"; do
+    [[ "$a" =~ ^disk[0-9]+(s[0-9]+)?$ ]] && mp="$(mount | sed -n "s|^/dev/$a on \(.*\) (.*|\1|p" | head -1)"
+  done
+  err "diskutil did not answer within 10s: the disk or its driver stopped responding."
+  echo "  Release the volume: sudo umount -f '${mp:-/Volumes/<name>}'   or unplug and replug the drive." >&2
+  echo "  If it keeps happening, suspect the drive, cable or power; image it first: dk recover image" >&2
+  exit 1
+}
+
 # Homebrew keg-only/sbin tools (e2fsprogs, mkntfs & friends) onto PATH
 for p in /opt/homebrew/opt/e2fsprogs /usr/local/opt/e2fsprogs; do
   [[ -d "$p/sbin" ]] && PATH="$PATH:$p/sbin:$p/bin"
@@ -53,7 +90,7 @@ _id_ok() { # accept this OS's device identifiers
   esac
 }
 
-_dev_exists() { case "$DK_OS" in Darwin) diskutil info "$1" >/dev/null 2>&1 ;; *) [[ -b "/dev/$1" ]] ;; esac; }
+_dev_exists() { case "$DK_OS" in Darwin) _du info "$1" >/dev/null ;; *) [[ -b "/dev/$1" ]] ;; esac; }
 
 _is_whole_disk() {
   case "$DK_OS" in
@@ -148,7 +185,10 @@ external_partitions() {
 }
 
 _external_partitions_darwin() {
-  diskutil list external physical 2>/dev/null | awk '
+  local out
+  out="$(_du list external physical)" || out=""
+  [[ ! -e "$DK_DU_STUCK" ]] || exit 1
+  printf '%s\n' "$out" | awk '
     /^ *[0-9]+:/ {
       id = $NF
       if (id ~ /^disk[0-9]+s[0-9]+$/) print id
@@ -176,7 +216,7 @@ part_info() { # $1=disk id  $2=key -> value, or "" if missing
 
 _part_info_darwin() {
   local out
-  out="$(diskutil info -plist "$1" 2>/dev/null | plutil -extract "$2" raw -o - - 2>/dev/null)" || out=""
+  out="$(_du info -plist "$1" | plutil -extract "$2" raw -o - - 2>/dev/null)" || out=""
   [[ "$out" == "null" ]] && out=""
   printf '%s' "$out"
 }
@@ -363,6 +403,7 @@ cmd_list() {
   printf '%s%-10s %-10s %-22s %s%s\n' "$c_bold" IDENT TYPE LABEL "MOUNTED AT" "$c_off"
   while IFS= read -r id; do
     kind="$(part_kind "$id" noprobe)"
+    [[ ! -e "$DK_DU_STUCK" ]] || exit 1
     label="$(volume_label "$id")"
     mp="$(mount_point_of "$id")"
     [[ -n "$mp" ]] || mp="${c_dim}(not mounted)${c_off}"
@@ -665,6 +706,7 @@ cmd_mount() {
   [[ -n "$parts" ]] || die "No external disks detected — is the drive plugged in? (see: dk list)"
   while IFS= read -r id; do
     kind="$(part_kind "$id" probe)"
+    [[ ! -e "$DK_DU_STUCK" ]] || exit 1
     case "$kind" in
       ntfs) require_stack_for ntfs; do_mount_ntfs "$id" && mounted_any=1 || failed=1 ;;
       ext)  require_stack_for ext;  do_mount_ext  "$id" && mounted_any=1 || failed=1 ;;
@@ -733,7 +775,7 @@ cmd_info() {
   case "$DK_OS" in
     Darwin)
       echo "${c_bold}== diskutil ==${c_off}"
-      diskutil info "$id" | grep -E 'Device Node|Volume Name|Disk Size|Volume Used|File System|Mounted|Mount Point|Media Name|Protocol|Content' || true ;;
+      _du info "$id" | grep -E 'Device Node|Volume Name|Disk Size|Volume Used|File System|Mounted|Mount Point|Media Name|Protocol|Content' || true ;;
     Linux)
       echo "${c_bold}== lsblk ==${c_off}"
       lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,MODEL "/dev/$id" || true
@@ -974,6 +1016,7 @@ cmd_format() {
 # ---------- automount daemon ----------
 daemon_reconcile() {
   local id kind
+  rm -f "$DK_DU_STUCK"   # the daemon outlives one stalled disk, so retry diskutil on each event
   while IFS= read -r id; do
     [[ -n "$id" ]] || continue
     kind="$(part_kind "$id" probe)" || continue

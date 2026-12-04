@@ -212,6 +212,12 @@ the macFUSE **kext** backend (FSKit is per-user and unavailable to daemons).
 - **Drive doesn't appear in `dk list` at all** → not a filesystem problem.
   Check cable/port and `system_profiler SPUSBDataType`. Spinning 2.5" HDDs can
   fail on low-power hubs — plug directly into the Mac.
+- **"diskutil did not answer within 10s"** → the disk or its driver stopped
+  responding (often a stalled read: weak power, a bad cable, or failing
+  sectors). dk stops instead of hanging. Release the volume with
+  `sudo umount -f '/Volumes/NAME'` (single quotes keep a `!` in the name
+  literal), or unplug and replug. If it recurs, give the drive its own power,
+  then image it before anything else: `dk recover image`.
 - **NTFS volume won't mount, "dirty" errors** → unclean Windows shutdown/unplug:
   `dk repair diskXsY`, or plug into Windows once and eject properly.
 - **"Journal needs recovery" on ext** → `dk repair diskXsY` (runs e2fsck).
