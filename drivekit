@@ -14,6 +14,10 @@ DAEMON_LABEL="com.drivekit.automount"
 DAEMON_PLIST="/Library/LaunchDaemons/$DAEMON_LABEL.plist"
 DAEMON_BIN="/usr/local/libexec/drivekit-automountd"
 DAEMON_LOG="/var/log/drivekit-automount.log"
+DAEMON_TOOLS_DIR="/usr/local/libexec/drivekit"   # root-owned copies of the tools the daemon runs
+DAEMON_TOOLS=(ntfs-3g ntfsfix)
+DAEMON_PATH="/usr/bin:/bin:/usr/sbin:/sbin:$DAEMON_TOOLS_DIR/bin"
+if [[ "$DK_OS" == "Darwin" ]]; then DK_STATE_DIR="/var/db/drivekit"; else DK_STATE_DIR="/var/lib/drivekit"; fi
 
 # ---------- ui helpers ----------
 c_bold=$'\033[1m'; c_dim=$'\033[2m'; c_red=$'\033[31m'; c_grn=$'\033[32m'
@@ -22,6 +26,10 @@ ok()   { printf '%s✔%s %s\n' "$c_grn" "$c_off" "$*"; }
 warn() { printf '%s!%s %s\n' "$c_yel" "$c_off" "$*"; }
 err()  { printf '%s✘%s %s\n' "$c_red" "$c_off" "$*" >&2; }
 die()  { err "$*"; exit 1; }
+
+# Disk-derived text can carry terminal escapes: drop control characters (C0, DEL, C1), keep tabs and newlines.
+_clean_text() { LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed $'s/\xc2[\x80-\x9f]//g'; }
+_clean() { printf '%s' "$1" | LC_ALL=C tr '\t\n' '  ' | _clean_text; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -43,8 +51,9 @@ _bounded() {
   cat "$out"; rm -f "$out"; return "$rc"
 }
 
-DK_DU_STUCK="${TMPDIR:-/tmp}/drivekit-diskutil-stuck.$$"   # $$ is shared by subshells, so one timeout stops the run
-trap 'rm -f "$DK_DU_STUCK"' EXIT
+DK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/drivekit.XXXXXX")"
+DK_DU_STUCK="$DK_TMP/diskutil-stuck"   # a file, not a variable, so a timeout inside a subshell stops the whole run
+trap 'rm -rf "$DK_TMP"' EXIT
 
 # diskutil query bounded to 10s; on overrun explain the way out and stop instead of hanging.
 _du() {
@@ -57,7 +66,8 @@ _du() {
     [[ "$a" =~ ^disk[0-9]+(s[0-9]+)?$ ]] && mp="$(mount | sed -n "s|^/dev/$a on \(.*\) (.*|\1|p" | head -1)"
   done
   err "diskutil did not answer within 10s: the disk or its driver stopped responding."
-  echo "  Release the volume: sudo umount -f '${mp:-/Volumes/<name>}'   or unplug and replug the drive." >&2
+  if [[ -n "$mp" ]]; then mp="$(printf '%q' "$mp")"; else mp="'/Volumes/<name>'"; fi
+  echo "  Release the volume: sudo umount -f $mp   or unplug and replug the drive." >&2
   echo "  If it keeps happening, suspect the drive, cable or power; image it first: dk recover image" >&2
   exit 1
 }
@@ -66,7 +76,7 @@ _du() {
 for p in /opt/homebrew/opt/e2fsprogs /usr/local/opt/e2fsprogs; do
   [[ -d "$p/sbin" ]] && PATH="$PATH:$p/sbin:$p/bin"
 done
-# launchd daemons get a bare PATH — include Homebrew bins explicitly
+# Homebrew bins for interactive use; cmd_daemon swaps in DAEMON_PATH so root never runs user-owned binaries
 PATH="$PATH:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin"
 
 # ---------- platform seam ----------
@@ -174,6 +184,7 @@ cmd_recover() {
   local dir; dir="$(project_dir)"
   [[ -f "$dir/recovery/recover.py" ]] || die "recovery module missing at $dir/recovery/recover.py"
   have python3 || die "python3 required (install Xcode Command Line Tools: xcode-select --install)"
+  rm -rf "$DK_TMP"   # exec skips the EXIT trap
   exec python3 "$dir/recovery/recover.py" "$@"
 }
 
@@ -245,7 +256,7 @@ _lsblk_or_blkid() { # $1=lsblk column  $2=blkid tag  $3=node
   printf '%s' "$v"
 }
 
-is_external() { [[ "$(part_info "$1" Internal)" != "true" ]]; }
+is_external() { [[ "$(part_info "$1" Internal)" == "false" ]]; }   # unknown (diskutil error) counts as internal
 
 # Classify a partition: ntfs, ext, exfat, fat, apfs/hfs, ntfs?, other.
 # Trust macOS's FilesystemType when present; fall back to partition Content;
@@ -276,7 +287,7 @@ part_kind() { # $1=id  $2="probe"|"noprobe" (default noprobe)
 # Read raw signatures to distinguish NTFS/exFAT/ext (needs sudo for /dev access).
 probe_signature() {
   local id="$1" sig magic
-  sig="$(sudo dd if="/dev/$id" bs=8 count=1 2>/dev/null | LC_ALL=C tr -d '\0' | strings | head -1)" || sig=""
+  sig="$(sudo dd if="/dev/$id" bs=8 count=1 2>/dev/null | LC_ALL=C tr -cd '[:print:]')" || sig=""   # not strings(1): an Xcode shim, unsafe in the root daemon
   case "$sig" in
     *NTFS*)  echo ntfs;  return ;;
     *EXFAT*) echo exfat; return ;;
@@ -333,7 +344,7 @@ expand_target() {
   _id_ok "$target" || die "Not a disk identifier: $target (expected diskXsY on macOS, sdb1/nvme0n1p2 on Linux)"
   _dev_exists "$target" || die "No such disk: $target (see: dk list)"
   if [[ "${EXTDISK_ALLOW_INTERNAL:-}" != "1" ]] && ! is_external "$target"; then
-    die "$target is an internal disk — refusing (set EXTDISK_ALLOW_INTERNAL=1 to override)."
+    die "$target is internal, or dk could not confirm it is external. Refusing (set EXTDISK_ALLOW_INTERNAL=1 to override)."
   fi
   if _is_whole_disk "$target"; then
     parts="$(_partitions_of "$target")"
@@ -357,7 +368,7 @@ ensure_unmounted() { # release any mount (native, FUSE, or anylinuxfs VM) before
   local id="$1" mp
   mp="$(mount_point_of "$id")"
   [[ -n "$mp" ]] || return 0
-  echo "Unmounting $id ($mp) first..."
+  echo "Unmounting $id ($(_clean "$mp")) first..."
   if [[ "$DK_OS" != "Darwin" ]]; then
     sudo umount "$mp" 2>/dev/null || sudo umount "/dev/$id" 2>/dev/null \
       || die "Could not unmount $id — close whatever is using it and retry."
@@ -405,9 +416,9 @@ cmd_list() {
     kind="$(part_kind "$id" noprobe)"
     [[ ! -e "$DK_DU_STUCK" ]] || exit 1
     label="$(volume_label "$id")"
-    mp="$(mount_point_of "$id")"
+    mp="$(_clean "$(mount_point_of "$id")")"
     [[ -n "$mp" ]] || mp="${c_dim}(not mounted)${c_off}"
-    printf '%-10s %-10s %-22s %b\n' "$id" "$kind" "$label" "$mp"
+    printf '%-10s %-10s %-22s %s\n' "$id" "$kind" "$label" "$mp"
   done <<< "$parts"
 }
 
@@ -578,18 +589,18 @@ require_stack_for() { # $1 = ntfs|ext
 do_mount_ntfs() {
   local id="$1" label mp cur
   if mount | grep -E "^/dev/$id on " | grep -qi -e macfuse -e ntfs-3g; then
-    ok "$id is already mounted read-write ($(mount_point_of "$id"))"; return 0
+    ok "$id is already mounted read-write ($(_clean "$(mount_point_of "$id")"))"; return 0
   fi
   cur="$(mount_point_of "$id")"
   if [[ "${EXTDISK_RO:-}" == "1" ]]; then
     # read-only requested: macOS's native NTFS driver is the most stable ro option
-    if [[ -n "$cur" ]]; then ok "$id already mounted read-only at $cur"; return 0; fi
+    if [[ -n "$cur" ]]; then ok "$id already mounted read-only at $(_clean "$cur")"; return 0; fi
     if diskutil mount "$id" >/dev/null; then ok "Mounted $id read-only (native driver)."
     else err "Could not mount $id read-only"; return 1; fi
     return 0
   fi
   if [[ -n "$cur" ]]; then
-    echo "Unmounting macOS read-only mount at $cur ..."
+    echo "Unmounting macOS read-only mount at $(_clean "$cur") ..."
     diskutil unmount "$id" >/dev/null || sudo diskutil unmount "$id" >/dev/null \
       || { err "Could not release existing mount on $id"; return 1; }
   fi
@@ -625,7 +636,7 @@ do_mount_ext() {
   # an anylinuxfs mount is NFS and won't show as /dev/$id on, so detect via mount_point_of
   cur="$(mount_point_of "$id")"
   if [[ "${EXTDISK_RW:-}" != "1" ]]; then
-    if [[ -n "$cur" ]]; then ok "$id is already mounted ($cur)"; return 0; fi
+    if [[ -n "$cur" ]]; then ok "$id is already mounted ($(_clean "$cur"))"; return 0; fi
     label="$(volume_label "$id")"
     mp="$(unique_mountpoint "$MOUNT_ROOT/$label")"
     mount_ext_readonly "$id" "$mp"
@@ -633,7 +644,7 @@ do_mount_ext() {
   fi
   # read-write: release any existing (read-only) mount first — one mount per partition
   if [[ -n "$cur" ]]; then
-    echo "Unmounting existing read-only mount at $cur ..."
+    echo "Unmounting existing read-only mount at $(_clean "$cur") ..."
     diskutil unmount "$id" >/dev/null 2>&1 || sudo umount "$cur" 2>/dev/null \
       || { err "Could not release existing mount on $id"; return 1; }
     [[ "$cur" == "$MOUNT_ROOT/"* ]] && sudo rmdir "$cur" 2>/dev/null || true
@@ -705,6 +716,8 @@ cmd_mount() {
   else parts="$(external_partitions)"; fi
   [[ -n "$parts" ]] || die "No external disks detected — is the drive plugged in? (see: dk list)"
   while IFS= read -r id; do
+    # a crafted volume name could inject an id into the external list, so confirm each one
+    if [[ -z "$target" ]] && ! is_external "$id"; then warn "Skipping $id (not confirmed external)"; continue; fi
     kind="$(part_kind "$id" probe)"
     [[ ! -e "$DK_DU_STUCK" ]] || exit 1
     case "$kind" in
@@ -716,7 +729,7 @@ cmd_mount() {
           if diskutil mount "$id" >/dev/null; then ok "Mounted $id natively ($kind)."
           else warn "Could not mount $id"; failed=1; fi
         else
-          ok "$id already mounted at $mp (native $kind)"
+          ok "$id already mounted at $(_clean "$mp") (native $kind)"
         fi ;;
       *) warn "Skipping $id (unrecognized filesystem: $kind)" ;;
     esac
@@ -731,10 +744,11 @@ cmd_unmount() {
   else parts="$(external_partitions)"; fi
   [[ -n "$parts" ]] || { warn "No external disks detected."; return 0; }
   while IFS= read -r id; do
+    if [[ -z "$target" ]] && ! is_external "$id"; then warn "Skipping $id (not confirmed external)"; continue; fi
     mp="$(mount_point_of "$id")"
     [[ -n "$mp" ]] || continue
     did_any=1
-    echo "Unmounting $id ($mp)..."
+    echo "Unmounting $id ($(_clean "$mp"))..."
     if have anylinuxfs && [[ -n "$(anylinuxfs_mount_point "$id")" ]]; then
       # `anylinuxfs unmount` argument semantics are UNVERIFIED — try targeted, then bare
       sudo anylinuxfs unmount "$mp" 2>/dev/null \
@@ -756,7 +770,7 @@ cmd_unmount() {
     else
       failed=1
       err "Could not unmount $id — something is still using it."
-      echo "  Close Finder windows/apps using it, or find the culprit: sudo lsof +D \"$mp\""
+      echo "  Close Finder windows/apps using it, or find the culprit: sudo lsof +D $(printf '%q' "$mp")"
       echo "  Last resort (may lose unsaved writes): diskutil unmount force $id"
     fi
   done <<< "$parts"
@@ -775,23 +789,23 @@ cmd_info() {
   case "$DK_OS" in
     Darwin)
       echo "${c_bold}== diskutil ==${c_off}"
-      _du info "$id" | grep -E 'Device Node|Volume Name|Disk Size|Volume Used|File System|Mounted|Mount Point|Media Name|Protocol|Content' || true ;;
+      _du info "$id" | grep -E 'Device Node|Volume Name|Disk Size|Volume Used|File System|Mounted|Mount Point|Media Name|Protocol|Content' | _clean_text || true ;;
     Linux)
       echo "${c_bold}== lsblk ==${c_off}"
-      lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,MODEL "/dev/$id" || true
-      sudo blkid "/dev/$id" 2>/dev/null || true ;;
+      lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,MODEL "/dev/$id" | _clean_text || true
+      sudo blkid "/dev/$id" 2>/dev/null | _clean_text || true ;;
   esac
   case "$kind" in
     ntfs)
       have ntfsinfo || die "ntfsinfo not installed — run: dk setup"
       echo; echo "${c_bold}== ntfsinfo ==${c_off}"
       local out
-      if out="$(sudo ntfsinfo -m -f "/dev/$id" 2>/dev/null)"; then printf '%s\n' "$out" | head -30
+      if out="$(sudo ntfsinfo -m -f "/dev/$id" 2>/dev/null)"; then printf '%s\n' "$out" | head -30 | _clean_text
       else warn "ntfsinfo could not read $id (mounted volumes need unmounting first)"; fi ;;
     ext)
       have dumpe2fs || die "dumpe2fs not installed — run: dk setup"
       echo; echo "${c_bold}== dumpe2fs ==${c_off}"
-      sudo dumpe2fs -h "/dev/$id" 2>/dev/null || warn "dumpe2fs could not read $id" ;;
+      sudo dumpe2fs -h "/dev/$id" 2>/dev/null | _clean_text || warn "dumpe2fs could not read $id" ;;
     *) echo; warn "No extra details for filesystem type: $kind" ;;
   esac
 }
@@ -933,7 +947,7 @@ cmd_format() {
   _id_ok "$target" || die "Not a disk identifier: $target"
   _dev_exists "$target" || die "No such disk: $target"
   if [[ "${EXTDISK_ALLOW_INTERNAL:-}" != "1" ]] && ! is_external "$target"; then
-    die "$target is an internal disk — refusing to format."
+    die "$target is internal, or dk could not confirm it is external. Refusing to format."
   fi
   case "$fs" in ntfs|ext4|ext3|ext2|exfat|fat32) ;; *) die "Unsupported filesystem: $fs" ;; esac
   case "$fs" in
@@ -944,6 +958,7 @@ cmd_format() {
   local size name
   size="$(part_info "$target" TotalSize)"; name="$(part_info "$target" MediaName)"
   [[ -n "$name" ]] || name="$(part_info "$(whole_disk_of "$target")" MediaName)"   # slices: use parent disk's name
+  name="$(_clean "$name")"
   confirm_or_die "$target" \
     "THIS ERASES ALL DATA on $target (${name:-unknown device}, ${size:-?} bytes) -> $fs \"$label\""
 
@@ -1014,11 +1029,117 @@ cmd_format() {
 }
 
 # ---------- automount daemon ----------
+# True if $1 and every folder above it are real (not symlinks), root-owned, and not group/other-writable.
+_root_owned_chain() {
+  local p="$1" st
+  [[ "$p" == /* ]] || return 1
+  while :; do
+    [[ -e "$p" && ! -L "$p" ]] || return 1
+    st="$(stat -f '%u %Lp' "$p")" || return 1
+    [[ "${st% *}" == 0 ]] && (( (8#${st#* } & 8#022) == 0 )) || return 1
+    [[ "$p" != / ]] || return 0
+    p="$(dirname "$p")"
+  done
+}
+
+_macho_deps() { # libraries a Mach-O file loads, minus the OS's own (SIP-protected) ones
+  otool -l "$1" | awk '
+    /cmd LC_(LOAD|LOAD_WEAK|REEXPORT|LOAD_UPWARD|LAZY_LOAD)_DYLIB$/ { want = 1; next }
+    want && $1 == "name" {
+      want = 0; sub(/^ *name /, ""); sub(/ \(offset [0-9]+\)$/, "")
+      if ($0 !~ /^\/(usr\/lib|System\/Library)\//) print
+    }'
+}
+
+_refuse_tool() { # $1 = tool, $2 = the file that failed
+  err "Refusing to run $1 as root: $2, or a folder above it, is not root-owned, is writable by others, or could not be inspected."
+  echo "  Run 'dk automount enable' to install root-owned copies in $DAEMON_TOOLS_DIR (again after upgrading ntfs-3g or macFUSE)." >&2
+}
+
+# Enable-time check (runs otool): print tool $1's path only if it and every library it loads pass _root_owned_chain.
+# Libraries installed elsewhere by root (macFUSE's framework) are trusted as installed, so only staged copies are walked.
+_trusted_tool() {
+  local path f d deps i=0 seen=" "
+  local -a todo
+  path="$(type -P "$1")" || { err "$1 not found in $DAEMON_TOOLS_DIR/bin. Run: dk automount enable"; return 1; }
+  todo=("$path")
+  while (( i < ${#todo[@]} )); do
+    f="${todo[i]}"; i=$((i+1))
+    [[ "$seen" != *" $f "* ]] || continue
+    seen="$seen$f "
+    if ! _root_owned_chain "$f" || ! deps="$(_macho_deps "$f")"; then _refuse_tool "$1" "$f"; return 1; fi
+    [[ "$f" == "$path" || "$f" == "$DAEMON_TOOLS_DIR/"* ]] || continue
+    while IFS= read -r d; do [[ -z "$d" ]] || todo+=("$d"); done <<< "$deps"
+  done
+  printf '%s' "$path"
+}
+
+# Daemon-time check: no otool or strings, which are Xcode shims that would run the selected developer dir as root.
+_daemon_tools_ok() {
+  local t f
+  for t in "${DAEMON_TOOLS[@]}"; do
+    [[ "$(type -P "$t")" == "$DAEMON_TOOLS_DIR/bin/$t" ]] || { _refuse_tool "$t" "$(type -P "$t" || echo "$t (missing)")"; return 1; }
+  done
+  _root_owned_chain "$DAEMON_TOOLS_DIR" || { _refuse_tool "${DAEMON_TOOLS[0]}" "$DAEMON_TOOLS_DIR"; return 1; }
+  while IFS= read -r f; do
+    _root_owned_chain "$f" || { _refuse_tool "${DAEMON_TOOLS[0]}" "$f"; return 1; }
+  done < <(find "$DAEMON_TOOLS_DIR" -mindepth 1)
+}
+
+# Absolute paths embedded in file $1 (plugin dirs, data dirs) that lead into a folder a non-root user can write.
+_user_paths() {
+  local s p
+  strings -a "$1" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\// && !seen[$i]++) print $i }' | while IFS= read -r s; do
+    p="$s"; while [[ ! -d "$p" ]]; do p="$(dirname "$p")"; done
+    _root_owned_chain "$(cd -P "$p" && pwd)" || printf '%s\n' "$s"
+  done
+}
+
+# Copy tools $2.. and the user-writable libraries they load into $1/bin and $1/lib, relinked to those copies.
+# Embedded user-writable paths (ntfs-3g's reparse plugin dir) are overwritten in place with a path nobody can create.
+_stage_tools() {
+  local dest="$1" t src f d deps new s left i=0; shift
+  local -a todo=()
+  sudo mkdir -p "$dest/bin" "$dest/lib"
+  for t in "$@"; do
+    src="$(command -v "$t")" || die "$t not installed. Run: dk setup"
+    sudo install -m 755 "$src" "$dest/bin/$t"
+    todo+=("$dest/bin/$t")
+  done
+  while (( i < ${#todo[@]} )); do
+    f="${todo[i]}"; i=$((i+1))
+    deps="$(_macho_deps "$f")" || die "Could not list the libraries $f loads (otool)."
+    while IFS= read -r d; do
+      [[ -n "$d" && "$d" != "$dest/"* ]] || continue
+      [[ "$d" == /* ]] || die "$f loads $d, which dk cannot relocate."
+      ! _root_owned_chain "$d" || continue
+      new="$dest/lib/$(basename "$d")"
+      if [[ ! -e "$new" ]]; then sudo install -m 755 "$d" "$new"; todo+=("$new"); fi
+      sudo install_name_tool -change "$d" "$new" "$f" 2>/dev/null || die "Could not relink $f"
+    done <<< "$deps"
+    left="$(_user_paths "$f")" || die "Could not scan $f for embedded paths (strings)."
+    while IFS= read -r s; do
+      [[ -n "$s" && "$s" != "$dest/"* ]] || continue
+      (( ${#s} >= ${#DAEMON_TOOLS_DIR} + 5 )) || die "$f embeds $s, which is too short to patch; automount stays off."
+      # same length, padded with slashes, so nothing shifts and any path built on it stays under the missing "none"
+      sudo perl -0777 -pi -e 'BEGIN { ($o, $n) = splice(@ARGV, 0, 2) } s/\Q$o\E/$n . ("\/" x (length($o) - length($n)))/ge' \
+        "$s" "$DAEMON_TOOLS_DIR/none" "$f" || die "Could not patch $f"
+    done <<< "$left"
+    left="$(_user_paths "$f")" || die "Could not scan $f for embedded paths (strings)."
+    while IFS= read -r s; do
+      [[ -z "$s" || "$s" == "$dest/"* ]] || die "$f still points at user-writable $s; automount stays off."
+    done <<< "$left"
+    sudo codesign -f -s - "$f" 2>/dev/null || die "Could not re-sign $f"   # relinking voids the signature; Apple Silicon runs only signed code
+  done
+}
+
 daemon_reconcile() {
   local id kind
   rm -f "$DK_DU_STUCK"   # the daemon outlives one stalled disk, so retry diskutil on each event
+  _daemon_tools_ok || return 1
   while IFS= read -r id; do
     [[ -n "$id" ]] || continue
+    is_external "$id" || { echo "[drivekit-automountd] skipping $id: not confirmed external"; continue; }
     kind="$(part_kind "$id" probe)" || continue
     [[ "$kind" == "ntfs" ]] || continue
     do_mount_ntfs "$id" || true
@@ -1026,6 +1147,7 @@ daemon_reconcile() {
 }
 
 cmd_daemon() {
+  PATH="$DAEMON_PATH"
   [[ "$(id -u)" == "0" ]] || die "daemon must run as root (use: dk automount enable)"
   export EXTDISK_BACKEND=kext   # FSKit is per-user; not usable from a root daemon
   echo "[drivekit-automountd $VERSION] starting; initial reconcile"
@@ -1048,7 +1170,14 @@ cmd_automount() {
         warn "The automount daemon needs the macFUSE kernel extension (FSKit doesn't work for"
         warn "background daemons). It will load on first mount; approve it in Privacy & Security if asked."
       fi
+      _root_owned_chain "$(dirname "$DAEMON_TOOLS_DIR")" \
+        || die "$(dirname "$DAEMON_TOOLS_DIR") (or a folder above it) is not root-owned and protected; fix that before enabling automount."
       echo "Installing automount daemon (needs sudo)..."
+      sudo rm -rf "$DAEMON_TOOLS_DIR"
+      _stage_tools "$DAEMON_TOOLS_DIR" "${DAEMON_TOOLS[@]}"
+      sudo chown -R root:wheel "$DAEMON_TOOLS_DIR"
+      ( PATH="$DAEMON_PATH"; for t in "${DAEMON_TOOLS[@]}"; do _trusted_tool "$t" >/dev/null || exit 1; done; _daemon_tools_ok ) \
+        || die "The tool copies in $DAEMON_TOOLS_DIR failed the root-ownership check, so automount stays off."
       sudo mkdir -p "$(dirname "$DAEMON_BIN")"
       sudo cp "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" "$DAEMON_BIN"
       sudo chown root:wheel "$DAEMON_BIN"; sudo chmod 755 "$DAEMON_BIN"
@@ -1061,6 +1190,8 @@ cmd_automount() {
   <array><string>$DAEMON_BIN</string><string>daemon</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>$DAEMON_PATH</string></dict>
   <key>StandardOutPath</key><string>$DAEMON_LOG</string>
   <key>StandardErrorPath</key><string>$DAEMON_LOG</string>
 </dict></plist>
@@ -1073,6 +1204,7 @@ EOF
     disable)
       sudo launchctl bootout system "$DAEMON_PLIST" 2>/dev/null || true
       sudo rm -f "$DAEMON_PLIST" "$DAEMON_BIN"
+      sudo rm -rf "$DAEMON_TOOLS_DIR"
       ok "Automount disabled and removed." ;;
     status)
       if [[ -f "$DAEMON_PLIST" ]]; then
@@ -1119,7 +1251,7 @@ cmd_health() {
 
 # ---------- benchmark ----------
 cmd_benchmark() {
-  local id="" write=0 arg mp node out rate
+  local id="" write=0 arg mp node out rate bench
   for arg in "$@"; do case "$arg" in --write|-w) write=1 ;; *) id="$arg" ;; esac; done
   [[ -n "$id" ]] || die "Which disk? e.g.: dk benchmark disk4 (see: dk list)"
   id="$(expand_single "$id")"            # whole disk or a partition
@@ -1132,10 +1264,11 @@ cmd_benchmark() {
   if [[ "$write" == 1 ]]; then
     mp="$(mount_point_of "$id")"
     [[ -n "$mp" ]] || die "Write test needs the volume mounted — run: dk mount $id"
-    trap 'rm -f "$mp/dk_bench.tmp"' RETURN     # clean up even on interrupt/failure
-    echo "Sequential write test (1 GiB) to $mp/dk_bench.tmp ..."
-    out="$(dd if=/dev/zero of="$mp/dk_bench.tmp" bs=1m count=1024 2>&1 | tail -1)"; sync
-    rm -f "$mp/dk_bench.tmp"
+    bench="$(mktemp "$mp/dk_bench.XXXXXX")" || die "Could not create a test file on $(_clean "$mp")"
+    trap 'rm -f "$bench"; trap - RETURN' RETURN     # clean up even on interrupt/failure
+    echo "Sequential write test (1 GiB) to $(_clean "$bench") ..."
+    out="$(dd if=/dev/zero of="$bench" bs=1m count=1024 2>&1 | tail -1)"; sync
+    rm -f "$bench"
     ok "Write: $(parse_dd_rate "$out") MB/s"
   fi
   echo "  ${c_dim}Numbers can be capped by the USB bridge, not the disk; sustained speed may be lower.${c_off}"
@@ -1169,12 +1302,13 @@ cmd_clone() {
     # disk-to-disk (or partition): DESTRUCTIVE to target
     local tgt="${dst#/dev/}"; tgt="${tgt#r}"
     _dev_exists "$tgt" || die "No such target disk: $dst"
-    is_external "$tgt" || [[ "${EXTDISK_ALLOW_INTERNAL:-}" == 1 ]] || die "Target $tgt is internal — refusing."
+    is_external "$tgt" || [[ "${EXTDISK_ALLOW_INTERNAL:-}" == 1 ]] || die "Target $tgt is internal, or dk could not confirm it is external. Refusing."
     local ssz tsz; ssz="$(part_info "$srcp" TotalSize)"; tsz="$(part_info "$tgt" TotalSize)"
     [[ -z "$ssz" || -z "$tsz" ]] || (( tsz >= ssz )) || die "Target ($(human "$tsz")) is smaller than source ($(human "$ssz"))."
     confirm_or_die "$tgt" "CLONE $srcp -> $tgt ERASES ALL DATA on $tgt ($(human "${tsz:-0}"))."
     ensure_unmounted "$tgt"
     echo "Cloning $srcp -> $tgt (ddrescue)..."
+    sudo mkdir -p "$DK_STATE_DIR"; sudo chmod 700 "$DK_STATE_DIR"
     sudo ddrescue -f "$srcnode" "$(raw_node "$tgt")" "$(scratch_map "$srcp" "$tgt")"
     sudo rm -f "$(scratch_map "$srcp" "$tgt")"   # a finished map would turn the next clone into a no-op
     ok "Clone complete. Verify: sudo cmp -n ${ssz:-0} $srcnode $(raw_node "$tgt")"
@@ -1195,7 +1329,7 @@ expand_single() { # like single_target but for clone/partition sources (id requi
   local t="${1#/dev/}"
   _id_ok "$t" || die "Not a disk identifier: $t (see: dk list)"
   _dev_exists "$t" || die "No such disk: $t"
-  [[ "${EXTDISK_ALLOW_INTERNAL:-}" == 1 ]] || is_external "$t" || die "$t is an internal disk — refusing."
+  [[ "${EXTDISK_ALLOW_INTERNAL:-}" == 1 ]] || is_external "$t" || die "$t is internal, or dk could not confirm it is external. Refusing."
   printf '%s' "$t"
 }
 
@@ -1205,7 +1339,7 @@ human() { # bytes -> 1.5G
     printf (i == 1 ? "%d%s" : "%.1f%s"), b, u[i] }'
 }
 
-scratch_map() { printf '%s' "${TMPDIR:-/tmp}/dk-clone-$1-$2.map"; }
+scratch_map() { printf '%s' "$DK_STATE_DIR/clone-$1-$2.map"; }   # root-only dir; the map survives an interrupted clone so a rerun resumes
 
 guard_image_dir() { # refuse writing the image onto the source disk
   local img="$1" src="$2" dir dev
@@ -1241,7 +1375,7 @@ part_list() {
   disk="$(expand_single "$(whole_disk_of "$disk")")"
   part_require
   echo "${c_bold}Partitions on $disk:${c_off}"
-  sudo sgdisk -p "/dev/$disk"
+  sudo sgdisk -p "/dev/$disk" | _clean_text
 }
 
 # shrink/grow an ext or NTFS partition. Filesystem-first for shrink, partition-first for grow.
@@ -1399,4 +1533,4 @@ main() {
     *) usage >&2; die "Unknown command: $cmd" ;;
   esac
 }
-main "$@"
+[[ "${BASH_SOURCE[0]}" != "$0" ]] || main "$@"   # sourcing (tests) only loads the functions

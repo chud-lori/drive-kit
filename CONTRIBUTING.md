@@ -5,7 +5,8 @@ plus a small Python recovery module.
 
 ## Before you open a PR
 
-- Run `shellcheck drivekit install.sh` and `bash -n drivekit`. Both must be clean.
+- Run `shellcheck drivekit install.sh tests/run.sh` and `bash -n drivekit`. Both must be clean.
+- Run `tests/run.sh`. It stubs `diskutil` and `sudo`, so it never touches a disk.
 - Match the surrounding style. The script uses the `ok` / `warn` / `err` / `die`
   helpers and the `have` command check. Keep comments to a line where they earn it.
 - Test disk-touching changes on a scratch USB stick or a disk image, never on a
