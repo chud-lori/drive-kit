@@ -55,7 +55,7 @@ t_reconcile_fails_closed() {
 }
 t_plist_has_minimal_path() {
   sudo() { if [[ "$1" == tee ]]; then cat >"$work/plist"; fi; }
-  require_stack_for() { :; }; _stage_tools() { :; }; _trusted_tool() { :; }; kmutil() { :; }
+  require_stack_for() { :; }; _stage_tools() { :; }; _trusted_tool() { :; }; _daemon_tools_ok() { :; }; kmutil() { :; }
   cmd_automount enable >/dev/null 2>&1
   [[ "$(plutil -extract EnvironmentVariables.PATH raw -o - "$work/plist")" == "$DAEMON_PATH" ]] \
     && [[ "$DAEMON_PATH" != *homebrew* ]]
@@ -75,7 +75,36 @@ t_stage_relinks_tools() {
     done <<< "$(_macho_deps "$f")"
   done
   compgen -G "$work/stage/lib/libntfs-3g.*.dylib" >/dev/null || return 1
-  "$work/stage/bin/ntfsfix" -V 2>&1 | grep -qi ntfsfix   # dyld resolved the relinked libraries
+  for f in "$work/stage"/bin/* "$work/stage"/lib/*; do
+    strings -a "$f" | grep -q /opt/homebrew && { echo "$f still embeds a Homebrew path"; return 1; }
+    ! _user_paths "$f" | grep -qvF "$work/stage/" || { echo "$f still embeds a user-writable path"; return 1; }
+  done
+  strings -a "$work/stage/bin/ntfs-3g" | grep -qE "^$DAEMON_TOOLS_DIR/none/+(ntfs-plugin-%08lx\.so)?\$" \
+    || { echo "plugin dir not patched"; return 1; }
+  "$work/stage/bin/ntfsfix" -V 2>&1 | grep -qi ntfsfix || return 1   # dyld resolved the relinked libraries
+  "$work/stage/bin/ntfs-3g" --version 2>&1 | grep -qi ntfs-3g        # and the patched binary still runs
+}
+t_daemon_check_skips_xcode_tools() {
+  otool() { touch "$work/xcode_called"; }; strings() { touch "$work/xcode_called"; }
+  DAEMON_TOOLS_DIR=/usr; PATH=/usr/bin
+  DAEMON_TOOLS=(cmp); : "${DAEMON_TOOLS[@]}"
+  find() { printf '/usr/bin/cmp\n'; }
+  _daemon_tools_ok || return 1
+  [[ ! -e "$work/xcode_called" ]] || return 1
+  mkdir -p "$work/ubin"; : >"$work/ubin/planted"
+  find() { printf '/usr/bin/cmp\n%s\n' "$work/ubin/planted"; }
+  ! _daemon_tools_ok 2>/dev/null
+}
+t_probe_skips_strings() {
+  strings() { touch "$work/xcode_called"; }
+  sudo() { [[ "$*" == *count=1* && "$*" == *bs=8* ]] && printf '\353R\220NTFS    '; }
+  [[ "$(probe_signature disk9s1)" == ntfs && ! -e "$work/xcode_called" ]]
+}
+t_enable_checks_parent_first() {
+  DAEMON_TOOLS_DIR="$work/userdir/drivekit"; mkdir -p "$work/userdir"
+  sudo() { touch "$work/sudo_called"; }; require_stack_for() { :; }; kmutil() { :; }
+  local out; out="$(cmd_automount enable 2>&1)"
+  [[ "$out" == *"not root-owned and protected"* && ! -e "$work/sudo_called" ]]
 }
 
 if [[ "$DK_OS" == Darwin ]]; then
@@ -88,8 +117,11 @@ if [[ "$DK_OS" == Darwin ]]; then
   check "daemon plist sets a PATH without user-writable dirs" t_plist_has_minimal_path
   check "every system dir on the daemon PATH is root-owned" t_daemon_path_root_owned
   if command -v ntfs-3g >/dev/null && command -v ntfsfix >/dev/null && command -v install_name_tool >/dev/null; then
-    check "automount enable stages ntfs-3g with relinked libraries" t_stage_relinks_tools
+    check "automount enable stages ntfs-3g relinked, with no user-writable embedded paths" t_stage_relinks_tools
   else skip "staging (ntfs-3g or install_name_tool not installed)"; fi
+  check "the daemon re-check runs no otool or strings" t_daemon_check_skips_xcode_tools
+  check "NTFS signature probe does not use strings" t_probe_skips_strings
+  check "automount enable checks the parent folder before any sudo write" t_enable_checks_parent_first
 else
   skip "root-ownership checks are macOS-only (the daemon is macOS-only)"
 fi
@@ -141,7 +173,7 @@ t_list_prints_no_escapes() {
 }
 t_unmount_hint_is_quoted() {
   external_partitions() { echo disk9s1; }; mount_point_of() { printf '%s' "$evil"; }
-  have() { return 1; }; sudo() { return 1; }; diskutil() { return 1; }
+  part_info() { printf false; }; have() { return 1; }; sudo() { return 1; }; diskutil() { return 1; }
   local hint; hint="$(cmd_unmount 2>&1 | grep 'lsof +D')"
   [[ "$hint" == *"sudo lsof +D \$'/Volumes/a b\\E]0;pwn\\a\\n"* && "$hint" != *$'\033'* ]]
 }
@@ -179,10 +211,24 @@ t_mount_rechecks_each_id() {
   local out; out="$(cmd_mount 2>&1)"
   [[ "$out" == *"MOUNTED disk9s1"* && "$out" != *"MOUNTED disk0s2"* && "$out" == *"Skipping disk0s2"* ]]
 }
+t_unmount_rechecks_each_id() {
+  external_partitions() { printf 'disk9s1\ndisk0s2\n'; }
+  part_info() { case "$1" in disk9s1) printf false ;; *) printf true ;; esac; }
+  mount_point_of() { printf '/Volumes/%s' "$1"; }
+  have() { return 1; }; sudo() { echo "UMOUNT $*"; }
+  local out; out="$(cmd_unmount 2>&1)"
+  [[ "$out" == *"UMOUNT umount /Volumes/disk9s1"* && "$out" != *disk0s2\)* && "$out" == *"Skipping disk0s2"* ]]
+}
+t_recover_cleans_tmp() {
+  mkdir -p "$work/py"; printf '#!/bin/sh\n[ -e "$DK_TMP_SEEN" ] && echo KEPT || echo GONE\n' >"$work/py/python3"
+  chmod +x "$work/py/python3"
+  local out; out="$(cd "$here/.." && PATH="$work/py:$PATH" dk_run 'export DK_TMP_SEEN="$DK_TMP"; cmd_recover scan x' 2>&1)"
+  [[ "$out" == GONE ]]
+}
 t_reconcile_rechecks_each_id() {
   external_partitions() { printf 'disk9s1\ndisk0s2\n'; }
   part_info() { case "$1" in disk9s1) printf false ;; *) printf '' ;; esac; }
-  _trusted_tool() { :; }; part_kind() { echo ntfs; }
+  _daemon_tools_ok() { :; }; part_kind() { echo ntfs; }
   do_mount_ntfs() { echo "MOUNTED $1"; }
   local out; out="$(daemon_reconcile 2>&1)"
   [[ "$out" == *"MOUNTED disk9s1"* && "$out" != *"MOUNTED disk0s2"* ]]
@@ -193,6 +239,8 @@ check "partition delete refuses a disk it cannot confirm is external" t_partitio
 check "clone refuses a target it cannot confirm is external" t_clone_refuses_unknown_target
 check "dk mount with no id re-checks every listed id" t_mount_rechecks_each_id
 check "the daemon re-checks every listed id" t_reconcile_rechecks_each_id
+check "dk unmount with no id re-checks every listed id" t_unmount_rechecks_each_id
+check "dk recover removes the private temp dir before exec" t_recover_cleans_tmp
 
 echo
 echo "$pass passed, $fail failed, $skip skipped"

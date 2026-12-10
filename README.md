@@ -209,9 +209,12 @@ the macFUSE **kext** backend (FSKit is per-user and unavailable to daemons).
 
 The daemon runs as root, so it never runs tools from the Homebrew prefix, which
 your user account can write to. `enable` copies `ntfs-3g`, `ntfsfix` and the
-libraries they load into the root-owned `/usr/local/libexec/drivekit/`, and the
-daemon refuses to run any tool unless the file and every folder above it are
-root-owned and writable only by root. After upgrading ntfs-3g or macFUSE, run
+libraries they load into the root-owned `/usr/local/libexec/drivekit/`. Paths
+built into those copies that point back into a user-writable folder (such as
+ntfs-3g's plugin folder) are rewritten to a root-owned path that does not exist,
+and `enable` stops if any remain. Before each mount the daemon refuses to run
+anything unless every file there and every folder above it are root-owned and
+writable only by root. After upgrading ntfs-3g or macFUSE, run
 `dk automount enable` again to refresh those copies; until then the daemon logs
 why it skipped the mount.
 

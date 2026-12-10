@@ -184,6 +184,7 @@ cmd_recover() {
   local dir; dir="$(project_dir)"
   [[ -f "$dir/recovery/recover.py" ]] || die "recovery module missing at $dir/recovery/recover.py"
   have python3 || die "python3 required (install Xcode Command Line Tools: xcode-select --install)"
+  rm -rf "$DK_TMP"   # exec skips the EXIT trap
   exec python3 "$dir/recovery/recover.py" "$@"
 }
 
@@ -286,7 +287,7 @@ part_kind() { # $1=id  $2="probe"|"noprobe" (default noprobe)
 # Read raw signatures to distinguish NTFS/exFAT/ext (needs sudo for /dev access).
 probe_signature() {
   local id="$1" sig magic
-  sig="$(sudo dd if="/dev/$id" bs=8 count=1 2>/dev/null | LC_ALL=C tr -d '\0' | strings | head -1)" || sig=""
+  sig="$(sudo dd if="/dev/$id" bs=8 count=1 2>/dev/null | LC_ALL=C tr -cd '[:print:]')" || sig=""   # not strings(1): an Xcode shim, unsafe in the root daemon
   case "$sig" in
     *NTFS*)  echo ntfs;  return ;;
     *EXFAT*) echo exfat; return ;;
@@ -743,6 +744,7 @@ cmd_unmount() {
   else parts="$(external_partitions)"; fi
   [[ -n "$parts" ]] || { warn "No external disks detected."; return 0; }
   while IFS= read -r id; do
+    if [[ -z "$target" ]] && ! is_external "$id"; then warn "Skipping $id (not confirmed external)"; continue; fi
     mp="$(mount_point_of "$id")"
     [[ -n "$mp" ]] || continue
     did_any=1
@@ -1049,7 +1051,12 @@ _macho_deps() { # libraries a Mach-O file loads, minus the OS's own (SIP-protect
     }'
 }
 
-# Print the absolute path of tool $1 only if it and every library it loads pass _root_owned_chain.
+_refuse_tool() { # $1 = tool, $2 = the file that failed
+  err "Refusing to run $1 as root: $2, or a folder above it, is not root-owned, is writable by others, or could not be inspected."
+  echo "  Run 'dk automount enable' to install root-owned copies in $DAEMON_TOOLS_DIR (again after upgrading ntfs-3g or macFUSE)." >&2
+}
+
+# Enable-time check (runs otool): print tool $1's path only if it and every library it loads pass _root_owned_chain.
 # Libraries installed elsewhere by root (macFUSE's framework) are trusted as installed, so only staged copies are walked.
 _trusted_tool() {
   local path f d deps i=0 seen=" "
@@ -1060,20 +1067,38 @@ _trusted_tool() {
     f="${todo[i]}"; i=$((i+1))
     [[ "$seen" != *" $f "* ]] || continue
     seen="$seen$f "
-    if ! _root_owned_chain "$f" || ! deps="$(_macho_deps "$f")"; then
-      err "Refusing to run $1 as root: $f, or a folder above it, is not root-owned, is writable by others, or could not be inspected."
-      echo "  Run 'dk automount enable' to install root-owned copies in $DAEMON_TOOLS_DIR (again after upgrading ntfs-3g or macFUSE)." >&2
-      return 1
-    fi
+    if ! _root_owned_chain "$f" || ! deps="$(_macho_deps "$f")"; then _refuse_tool "$1" "$f"; return 1; fi
     [[ "$f" == "$path" || "$f" == "$DAEMON_TOOLS_DIR/"* ]] || continue
     while IFS= read -r d; do [[ -z "$d" ]] || todo+=("$d"); done <<< "$deps"
   done
   printf '%s' "$path"
 }
 
+# Daemon-time check: no otool or strings, which are Xcode shims that would run the selected developer dir as root.
+_daemon_tools_ok() {
+  local t f
+  for t in "${DAEMON_TOOLS[@]}"; do
+    [[ "$(type -P "$t")" == "$DAEMON_TOOLS_DIR/bin/$t" ]] || { _refuse_tool "$t" "$(type -P "$t" || echo "$t (missing)")"; return 1; }
+  done
+  _root_owned_chain "$DAEMON_TOOLS_DIR" || { _refuse_tool "${DAEMON_TOOLS[0]}" "$DAEMON_TOOLS_DIR"; return 1; }
+  while IFS= read -r f; do
+    _root_owned_chain "$f" || { _refuse_tool "${DAEMON_TOOLS[0]}" "$f"; return 1; }
+  done < <(find "$DAEMON_TOOLS_DIR" -mindepth 1)
+}
+
+# Absolute paths embedded in file $1 (plugin dirs, data dirs) that lead into a folder a non-root user can write.
+_user_paths() {
+  local s p
+  strings -a "$1" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\// && !seen[$i]++) print $i }' | while IFS= read -r s; do
+    p="$s"; while [[ ! -d "$p" ]]; do p="$(dirname "$p")"; done
+    _root_owned_chain "$(cd -P "$p" && pwd)" || printf '%s\n' "$s"
+  done
+}
+
 # Copy tools $2.. and the user-writable libraries they load into $1/bin and $1/lib, relinked to those copies.
+# Embedded user-writable paths (ntfs-3g's reparse plugin dir) are overwritten in place with a path nobody can create.
 _stage_tools() {
-  local dest="$1" t src f d deps new i=0; shift
+  local dest="$1" t src f d deps new s left i=0; shift
   local -a todo=()
   sudo mkdir -p "$dest/bin" "$dest/lib"
   for t in "$@"; do
@@ -1092,14 +1117,26 @@ _stage_tools() {
       if [[ ! -e "$new" ]]; then sudo install -m 755 "$d" "$new"; todo+=("$new"); fi
       sudo install_name_tool -change "$d" "$new" "$f" 2>/dev/null || die "Could not relink $f"
     done <<< "$deps"
+    left="$(_user_paths "$f")" || die "Could not scan $f for embedded paths (strings)."
+    while IFS= read -r s; do
+      [[ -n "$s" && "$s" != "$dest/"* ]] || continue
+      (( ${#s} >= ${#DAEMON_TOOLS_DIR} + 5 )) || die "$f embeds $s, which is too short to patch; automount stays off."
+      # same length, padded with slashes, so nothing shifts and any path built on it stays under the missing "none"
+      sudo perl -0777 -pi -e 'BEGIN { ($o, $n) = splice(@ARGV, 0, 2) } s/\Q$o\E/$n . ("\/" x (length($o) - length($n)))/ge' \
+        "$s" "$DAEMON_TOOLS_DIR/none" "$f" || die "Could not patch $f"
+    done <<< "$left"
+    left="$(_user_paths "$f")" || die "Could not scan $f for embedded paths (strings)."
+    while IFS= read -r s; do
+      [[ -z "$s" || "$s" == "$dest/"* ]] || die "$f still points at user-writable $s; automount stays off."
+    done <<< "$left"
     sudo codesign -f -s - "$f" 2>/dev/null || die "Could not re-sign $f"   # relinking voids the signature; Apple Silicon runs only signed code
   done
 }
 
 daemon_reconcile() {
-  local id kind t
+  local id kind
   rm -f "$DK_DU_STUCK"   # the daemon outlives one stalled disk, so retry diskutil on each event
-  for t in "${DAEMON_TOOLS[@]}"; do _trusted_tool "$t" >/dev/null || return 1; done
+  _daemon_tools_ok || return 1
   while IFS= read -r id; do
     [[ -n "$id" ]] || continue
     is_external "$id" || { echo "[drivekit-automountd] skipping $id: not confirmed external"; continue; }
@@ -1133,11 +1170,13 @@ cmd_automount() {
         warn "The automount daemon needs the macFUSE kernel extension (FSKit doesn't work for"
         warn "background daemons). It will load on first mount; approve it in Privacy & Security if asked."
       fi
+      _root_owned_chain "$(dirname "$DAEMON_TOOLS_DIR")" \
+        || die "$(dirname "$DAEMON_TOOLS_DIR") (or a folder above it) is not root-owned and protected; fix that before enabling automount."
       echo "Installing automount daemon (needs sudo)..."
       sudo rm -rf "$DAEMON_TOOLS_DIR"
       _stage_tools "$DAEMON_TOOLS_DIR" "${DAEMON_TOOLS[@]}"
       sudo chown -R root:wheel "$DAEMON_TOOLS_DIR"
-      ( PATH="$DAEMON_PATH"; for t in "${DAEMON_TOOLS[@]}"; do _trusted_tool "$t" >/dev/null || exit 1; done ) \
+      ( PATH="$DAEMON_PATH"; for t in "${DAEMON_TOOLS[@]}"; do _trusted_tool "$t" >/dev/null || exit 1; done; _daemon_tools_ok ) \
         || die "The tool copies in $DAEMON_TOOLS_DIR failed the root-ownership check, so automount stays off."
       sudo mkdir -p "$(dirname "$DAEMON_BIN")"
       sudo cp "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" "$DAEMON_BIN"
