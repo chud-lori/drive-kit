@@ -207,6 +207,14 @@ partition read-write. Log: `/var/log/drivekit-automount.log`. The daemon needs
 the macFUSE **kext** backend (FSKit is per-user and unavailable to daemons).
 `dk automount disable` removes everything.
 
+The daemon runs as root, so it never runs tools from the Homebrew prefix, which
+your user account can write to. `enable` copies `ntfs-3g`, `ntfsfix` and the
+libraries they load into the root-owned `/usr/local/libexec/drivekit/`, and the
+daemon refuses to run any tool unless the file and every folder above it are
+root-owned and writable only by root. After upgrading ntfs-3g or macFUSE, run
+`dk automount enable` again to refresh those copies; until then the daemon logs
+why it skipped the mount.
+
 ## Troubleshooting
 
 - **Drive doesn't appear in `dk list` at all** → not a filesystem problem.
