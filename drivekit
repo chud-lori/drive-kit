@@ -16,6 +16,7 @@ DAEMON_BIN="/usr/local/libexec/drivekit-automountd"
 DAEMON_LOG="/var/log/drivekit-automount.log"
 DAEMON_TOOLS_DIR="/usr/local/libexec/drivekit"   # root-owned copies of the tools the daemon runs
 DAEMON_TOOLS=(ntfs-3g ntfsfix)
+DAEMON_DEPS_LIST="$DAEMON_TOOLS_DIR/deps.list"   # root-owned libraries the copies load from outside the folder
 DAEMON_PATH="/usr/bin:/bin:/usr/sbin:/sbin:$DAEMON_TOOLS_DIR/bin"
 if [[ "$DK_OS" == "Darwin" ]]; then DK_STATE_DIR="/var/db/drivekit"; else DK_STATE_DIR="/var/lib/drivekit"; fi
 
@@ -1084,6 +1085,11 @@ _daemon_tools_ok() {
   while IFS= read -r f; do
     _root_owned_chain "$f" || { _refuse_tool "${DAEMON_TOOLS[0]}" "$f"; return 1; }
   done < <(find "$DAEMON_TOOLS_DIR" -mindepth 1)
+  [[ -f "$DAEMON_DEPS_LIST" && -r "$DAEMON_DEPS_LIST" ]] \
+    || { _refuse_tool "${DAEMON_TOOLS[0]}" "$DAEMON_DEPS_LIST (missing)"; return 1; }
+  while IFS= read -r f || [[ -n "$f" ]]; do
+    [[ -z "$f" ]] || _root_owned_chain "$f" || { _refuse_tool "${DAEMON_TOOLS[0]}" "$f"; return 1; }
+  done < "$DAEMON_DEPS_LIST"
 }
 
 # Absolute paths embedded in file $1 (plugin dirs, data dirs) that lead into a folder a non-root user can write.
@@ -1098,7 +1104,7 @@ _user_paths() {
 # Copy tools $2.. and the user-writable libraries they load into $1/bin and $1/lib, relinked to those copies.
 # Embedded user-writable paths (ntfs-3g's reparse plugin dir) are overwritten in place with a path nobody can create.
 _stage_tools() {
-  local dest="$1" t src f d deps new s left i=0; shift
+  local dest="$1" t src f d deps new s left outside="" i=0; shift
   local -a todo=()
   sudo mkdir -p "$dest/bin" "$dest/lib"
   for t in "$@"; do
@@ -1112,7 +1118,7 @@ _stage_tools() {
     while IFS= read -r d; do
       [[ -n "$d" && "$d" != "$dest/"* ]] || continue
       [[ "$d" == /* ]] || die "$f loads $d, which dk cannot relocate."
-      ! _root_owned_chain "$d" || continue
+      if _root_owned_chain "$d"; then outside="$outside$d"$'\n'; continue; fi
       new="$dest/lib/$(basename "$d")"
       if [[ ! -e "$new" ]]; then sudo install -m 755 "$d" "$new"; todo+=("$new"); fi
       sudo install_name_tool -change "$d" "$new" "$f" 2>/dev/null || die "Could not relink $f"
@@ -1131,6 +1137,8 @@ _stage_tools() {
     done <<< "$left"
     sudo codesign -f -s - "$f" 2>/dev/null || die "Could not re-sign $f"   # relinking voids the signature; Apple Silicon runs only signed code
   done
+  printf '%s' "$outside" | sort -u | sudo tee "$dest/deps.list" >/dev/null || die "Could not write $dest/deps.list"
+  sudo chmod 644 "$dest/deps.list"
 }
 
 daemon_reconcile() {
