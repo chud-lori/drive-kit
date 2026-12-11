@@ -89,11 +89,33 @@ t_daemon_check_skips_xcode_tools() {
   DAEMON_TOOLS_DIR=/usr; PATH=/usr/bin
   DAEMON_TOOLS=(cmp); : "${DAEMON_TOOLS[@]}"
   find() { printf '/usr/bin/cmp\n'; }
+  DAEMON_DEPS_LIST="$work/deps.list"; printf '/usr/bin/true\n' >"$DAEMON_DEPS_LIST"
   _daemon_tools_ok || return 1
   [[ ! -e "$work/xcode_called" ]] || return 1
   mkdir -p "$work/ubin"; : >"$work/ubin/planted"
   find() { printf '/usr/bin/cmp\n%s\n' "$work/ubin/planted"; }
   ! _daemon_tools_ok 2>/dev/null
+}
+t_daemon_checks_outside_deps() {
+  DAEMON_TOOLS_DIR=/usr; PATH=/usr/bin; find() { printf '/usr/bin/cmp\n'; }
+  DAEMON_TOOLS=(cmp); : "${DAEMON_TOOLS[@]}"
+  mkdir -p "$work/ulib"; : >"$work/ulib/libswapped.dylib"
+  DAEMON_DEPS_LIST="$work/deps.list"
+  printf '/usr/bin/true\n%s\n' "$work/ulib/libswapped.dylib" >"$DAEMON_DEPS_LIST"
+  ! _daemon_tools_ok 2>/dev/null || { echo "accepted a library in a user-owned folder"; return 1; }
+  rm -f "$DAEMON_DEPS_LIST"
+  ! _daemon_tools_ok 2>/dev/null || { echo "accepted a missing manifest"; return 1; }
+}
+t_stage_records_outside_deps() {
+  sudo() { "$@"; }
+  _stage_tools "$work/stage2" ntfs-3g ntfsfix || return 1
+  [[ -f "$work/stage2/deps.list" ]] || return 1
+  local f d
+  for f in "$work/stage2"/bin/* "$work/stage2"/lib/*; do
+    while IFS= read -r d; do   # every link that leaves the folder must be in the manifest
+      [[ -z "$d" || "$d" == "$work/stage2/"* ]] || grep -qxF "$d" "$work/stage2/deps.list" || { echo "$d not recorded"; return 1; }
+    done <<< "$(_macho_deps "$f")"
+  done
 }
 t_probe_skips_strings() {
   strings() { touch "$work/xcode_called"; }
@@ -120,6 +142,10 @@ if [[ "$DK_OS" == Darwin ]]; then
     check "automount enable stages ntfs-3g relinked, with no user-writable embedded paths" t_stage_relinks_tools
   else skip "staging (ntfs-3g or install_name_tool not installed)"; fi
   check "the daemon re-check runs no otool or strings" t_daemon_check_skips_xcode_tools
+  check "the daemon refuses an outside library in a user-owned folder, or no manifest" t_daemon_checks_outside_deps
+  if command -v ntfs-3g >/dev/null && command -v install_name_tool >/dev/null; then
+    check "staging records every library left outside the folder" t_stage_records_outside_deps
+  else skip "manifest (ntfs-3g or install_name_tool not installed)"; fi
   check "NTFS signature probe does not use strings" t_probe_skips_strings
   check "automount enable checks the parent folder before any sudo write" t_enable_checks_parent_first
 else

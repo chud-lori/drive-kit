@@ -213,8 +213,9 @@ libraries they load into the root-owned `/usr/local/libexec/drivekit/`. Paths
 built into those copies that point back into a user-writable folder (such as
 ntfs-3g's plugin folder) are rewritten to a root-owned path that does not exist,
 and `enable` stops if any remain. Before each mount the daemon refuses to run
-anything unless every file there and every folder above it are root-owned and
-writable only by root. After upgrading ntfs-3g or macFUSE, run
+anything unless every file there, every library the copies still load from
+elsewhere (listed in `deps.list`), and every folder above them are root-owned
+and writable only by root. After upgrading ntfs-3g or macFUSE, run
 `dk automount enable` again to refresh those copies; until then the daemon logs
 why it skipped the mount.
 
